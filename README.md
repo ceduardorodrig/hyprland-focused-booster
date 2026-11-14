@@ -84,3 +84,12 @@ ram_boost = false # Enable RAM prioritization for focused application.
 ram_boost_value = 100.0 # Percentage of RAM prioritized for focused application. Values between 0.0 and 100.0 (inclusive)
 debug_logs = false # Enables debug logs (priority 7) to systemd journal. Defaults to true in debug builds
 ```
+
+<div align="center">
+
+### 🛡️ Human-in-the-Loop Agentic Engineering
+
+Developed by [Carlos Eduardo Rodrigues](https://github.com/ceduardorodrig) with AI coding agents.
+Every change is verified by the deterministic quality gate [StenioSentinel](https://github.com/ceduardorodrig/STENIO-SENTINEL).
+
+</div>
