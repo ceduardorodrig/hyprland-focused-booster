@@ -11,7 +11,7 @@ use std::{
 use serde::Deserialize;
 use systemd::sd_journal_log;
 
-use crate::boost::{ActiveClient, Op, PREVIOUS_CLIENT, WRITE_OPERATIONS, write_cgroup};
+use crate::boost::{ActiveClient, Op, PREVIOUS_CLIENT, WRITE_OPERATIONS, next_generation, write_cgroup};
 use crate::config::CONFIG;
 
 mod boost;
@@ -25,6 +25,7 @@ fn main() {
     LazyLock::force(&WRITE_OPERATIONS);
 
     if let Err(err) = ctrlc::set_handler(move || {
+        next_generation();
         let prev_lock = PREVIOUS_CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(previous) = prev_lock.as_ref() {
             write_cgroup(previous, Op::Revert);
@@ -107,6 +108,7 @@ fn get_active_client(cmd_sock: &Path) -> Result<Option<ActiveClient>, String> {
 
 fn sync_active_boost(cmd_sock: &Path) {
     let mut prev_lock = PREVIOUS_CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+    next_generation();
 
     match get_active_client(cmd_sock) {
         Ok(current) => match (prev_lock.as_ref(), current) {

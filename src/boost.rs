@@ -2,7 +2,10 @@ use std::fmt::Display;
 use std::str::Lines;
 use std::{
     fs, io,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -145,6 +148,11 @@ pub static WRITE_OPERATIONS: LazyLock<WriteFunctions> = LazyLock::new(|| {
 });
 
 pub static PREVIOUS_CLIENT: Mutex<Option<ActiveClient>> = Mutex::new(None);
+pub static BOOST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn next_generation() -> u64 {
+    BOOST_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
 
 pub fn write_cgroup_cpu(path: &str, name: &str, op: Op) {
     let path = format!("{path}/cpu.weight");
@@ -182,37 +190,79 @@ pub fn write_cgroup_mem(path: &str, name: &str, op: Op) {
 
 pub fn write_cgroup_dmem(path: &str, name: &str, op: Op) {
     let path = format!("{path}/dmem.low");
-    let values: &Vec<String> = match op {
+    let generation = BOOST_GENERATION.load(Ordering::SeqCst);
+    let values: &'static [String] = match op {
         Op::Boost => &DMEM_VALUES.boost,
         Op::Revert => &DMEM_VALUES.revert,
     };
 
-    let mut retry = 0;
-    let res = loop {
-        let write = values.iter().try_for_each(|value| fs::write(&path, value));
-
-        // dmemcg-booster might not be ready yet
-        let retryable = op == Op::Boost
-            && write
-                .as_ref()
-                .is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind()));
-
-        retry += 1;
-
-        if !retryable || retry >= RETRY_COUNT {
-            break write;
+    let first_write = values.iter().try_for_each(|value| fs::write(&path, value));
+    if first_write.is_ok() {
+        if CONFIG.debug_logs {
+            let joined = values.join(", ");
+            let values_str = joined.trim();
+            sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
         }
+        return;
+    }
 
-        sd_journal_log!(5, "Could not write to dmem.low. Retrying {retry} / {RETRY_COUNT}.").unwrap_or(());
-        thread::sleep(RETRY_DURATION);
-    };
+    let retryable = first_write
+        .as_ref()
+        .is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind()));
 
-    if let Err(err) = res {
-        sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
-    } else if CONFIG.debug_logs {
-        let joined = values.join(", ");
-        let values = joined.trim();
-        sd_journal_log!(7, "{op} VRAM for {name} with values: {values}.").unwrap_or(());
+    match op {
+        Op::Revert => {
+            let res = if retryable {
+                thread::sleep(RETRY_DURATION);
+                values.iter().try_for_each(|value| fs::write(&path, value))
+            } else {
+                first_write
+            };
+            if let Err(err) = res {
+                sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
+            } else if CONFIG.debug_logs {
+                let joined = values.join(", ");
+                let values_str = joined.trim();
+                sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
+            }
+        }
+        Op::Boost => {
+            if !retryable {
+                if let Err(err) = first_write {
+                    sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
+                }
+                return;
+            }
+            let name = name.to_string();
+            thread::spawn(move || {
+                let mut res = first_write;
+                for retry in 1..RETRY_COUNT {
+                    if BOOST_GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    sd_journal_log!(5, "Could not write to dmem.low. Retrying {retry} / {RETRY_COUNT}.").unwrap_or(());
+                    thread::sleep(RETRY_DURATION);
+                    if BOOST_GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    res = values.iter().try_for_each(|value| fs::write(&path, value));
+                    if res.is_ok()
+                        || !res
+                            .as_ref()
+                            .is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind()))
+                    {
+                        break;
+                    }
+                }
+                if let Err(err) = res {
+                    sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
+                } else if CONFIG.debug_logs {
+                    let joined = values.join(", ");
+                    let values_str = joined.trim();
+                    sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
+                }
+            });
+        }
     }
 }
 
