@@ -7,8 +7,13 @@ use std::{
     time::Duration,
 };
 
-use hyprland::data::Client;
 use systemd::sd_journal_log;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveClient {
+    pub pid: i32,
+    pub initial_title: String,
+}
 
 use crate::config::{CONFIG, Config};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +144,7 @@ pub static WRITE_OPERATIONS: LazyLock<WriteFunctions> = LazyLock::new(|| {
     ops
 });
 
-pub static PREVIOUS_CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+pub static PREVIOUS_CLIENT: Mutex<Option<ActiveClient>> = Mutex::new(None);
 
 pub fn write_cgroup_cpu(path: &str, name: &str, op: Op) {
     let path = format!("{path}/cpu.weight");
@@ -211,7 +216,7 @@ pub fn write_cgroup_dmem(path: &str, name: &str, op: Op) {
     }
 }
 
-pub fn write_cgroup(client: &Client, op: Op) {
+pub fn write_cgroup(client: &ActiveClient, op: Op) {
     let pid = client.pid;
     let name = &client.initial_title;
 
