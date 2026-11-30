@@ -59,12 +59,14 @@ const RETRY_DURATION: Duration = Duration::from_millis(500);
 const ACCEPTED_ERRORS: [io::ErrorKind; 2] = [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied];
 
 static DMEM_VALUES: LazyLock<DmemValueStrings> = LazyLock::new(|| {
-    parse_dmem_lines(
-        fs::read_to_string("/sys/fs/cgroup/dmem.capacity")
-            .expect("Could not read GPU devices")
-            .lines(),
-        &CONFIG,
-    )
+    let raw = match fs::read_to_string("/sys/fs/cgroup/dmem.capacity") {
+        Ok(content) => content,
+        Err(err) => {
+            sd_journal_log!(3, "Could not read GPU devices: {err}").unwrap_or(());
+            std::process::exit(1);
+        }
+    };
+    parse_dmem_lines(raw.lines(), &CONFIG)
 });
 
 fn parse_dmem_lines(lines: Lines, config: &Config) -> DmemValueStrings {
@@ -98,7 +100,13 @@ fn parse_dmem_lines(lines: Lines, config: &Config) -> DmemValueStrings {
 }
 
 static MEM_VALUES: LazyLock<MemValueStrings> = LazyLock::new(|| {
-    let mem_file = fs::read_to_string("/proc/meminfo").expect("Could not read meminfo");
+    let mem_file = match fs::read_to_string("/proc/meminfo") {
+        Ok(content) => content,
+        Err(err) => {
+            sd_journal_log!(3, "Could not read meminfo: {err}").unwrap_or(());
+            std::process::exit(1);
+        }
+    };
     parse_mem_lines(&mem_file, &CONFIG)
 });
 
@@ -108,15 +116,10 @@ fn parse_mem_lines(mem_file: &str, config: &Config) -> MemValueStrings {
         .find(|line| line.contains("MemTotal"))
         .and_then(|line| line.split_whitespace().nth(1));
 
-    if let Some(capacity) = mem_capacity {
+    if let Some(Ok(capacity_kb)) = mem_capacity.map(str::parse::<f64>) {
         MemValueStrings {
             revert: "0".to_string(),
-            boost: ((capacity.parse::<f64>().expect("Failed to parse memory capacity")
-                * 1024.0
-                * config.ram_boost_value
-                * 0.01)
-                .ceil() as u64)
-                .to_string(),
+            boost: ((capacity_kb * 1024.0 * config.ram_boost_value * 0.01).ceil() as u64).to_string(),
         }
     } else {
         sd_journal_log!(3, "Could not read memory capacity").unwrap_or(());
@@ -246,11 +249,7 @@ pub fn write_cgroup_dmem(path: &str, name: &str, op: Op) {
                         return;
                     }
                     res = values.iter().try_for_each(|value| fs::write(&path, value));
-                    if res.is_ok()
-                        || !res
-                            .as_ref()
-                            .is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind()))
-                    {
+                    if res.is_ok() || !res.as_ref().is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind())) {
                         break;
                     }
                 }
