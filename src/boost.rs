@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::str::Lines;
 use std::{
     fs, io,
     sync::{
-        LazyLock, Mutex,
+        LazyLock, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -54,7 +55,7 @@ pub struct CpuValueStrings {
 }
 
 const VRAM_CGROUP_NAMES: [&str; 2] = ["vram", "vidmem"];
-const RETRY_COUNT: i32 = 5;
+const MAX_RETRIES: i32 = 4;
 const RETRY_DURATION: Duration = Duration::from_millis(500);
 const ACCEPTED_ERRORS: [io::ErrorKind; 2] = [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied];
 
@@ -152,9 +153,73 @@ pub static WRITE_OPERATIONS: LazyLock<WriteFunctions> = LazyLock::new(|| {
 
 pub static PREVIOUS_CLIENT: Mutex<Option<ActiveClient>> = Mutex::new(None);
 pub static BOOST_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PATH_OP_SEQ: AtomicU64 = AtomicU64::new(0);
+static PATH_GENERATIONS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn next_generation() -> u64 {
     BOOST_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
+
+fn record_path_op(path: &str) -> u64 {
+    let seq = PATH_OP_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let mut map = PATH_GENERATIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    map.insert(path.to_string(), seq);
+    seq
+}
+
+fn current_path_op(path: &str) -> Option<u64> {
+    let map = PATH_GENERATIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    map.get(path).copied()
+}
+
+fn is_dmem_superseded(op: Op, path: &str, generation: u64, path_seq: u64) -> bool {
+    if current_path_op(path) != Some(path_seq) {
+        return true;
+    }
+    matches!(op, Op::Boost) && BOOST_GENERATION.load(Ordering::SeqCst) != generation
+}
+
+fn should_log_dmem_error(op: Op, err: &io::Error) -> bool {
+    !(op == Op::Revert && err.kind() == io::ErrorKind::NotFound)
+}
+
+fn log_dmem_result(op: Op, path: &str, name: &str, values: &[String], res: &io::Result<()>) {
+    if let Err(err) = res {
+        if should_log_dmem_error(op, err) {
+            sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
+        }
+    } else if CONFIG.debug_logs {
+        let joined = values.join(", ");
+        let values_str = joined.trim();
+        sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
+    }
+}
+
+fn retry_dmem_write(
+    path: &str,
+    op: Op,
+    values: &[String],
+    generation: u64,
+    path_seq: u64,
+    first_write: io::Result<()>,
+    retry_delay: Duration,
+) -> Option<io::Result<()>> {
+    let mut res = first_write;
+    for retry in 1..=MAX_RETRIES {
+        if is_dmem_superseded(op, path, generation, path_seq) {
+            return None;
+        }
+        sd_journal_log!(5, "Could not write to dmem.low. Retrying {retry} / {MAX_RETRIES}.").unwrap_or(());
+        thread::sleep(retry_delay);
+        if is_dmem_superseded(op, path, generation, path_seq) {
+            return None;
+        }
+        res = values.iter().try_for_each(|value| fs::write(path, value));
+        if res.is_ok() || !res.as_ref().is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind())) {
+            break;
+        }
+    }
+    Some(res)
 }
 
 pub fn write_cgroup_cpu(path: &str, name: &str, op: Op) {
@@ -194,6 +259,7 @@ pub fn write_cgroup_mem(path: &str, name: &str, op: Op) {
 pub fn write_cgroup_dmem(path: &str, name: &str, op: Op) {
     let path = format!("{path}/dmem.low");
     let generation = BOOST_GENERATION.load(Ordering::SeqCst);
+    let path_seq = record_path_op(&path);
     let values: &'static [String] = match op {
         Op::Boost => &DMEM_VALUES.boost,
         Op::Revert => &DMEM_VALUES.revert,
@@ -201,68 +267,24 @@ pub fn write_cgroup_dmem(path: &str, name: &str, op: Op) {
 
     let first_write = values.iter().try_for_each(|value| fs::write(&path, value));
     if first_write.is_ok() {
-        if CONFIG.debug_logs {
-            let joined = values.join(", ");
-            let values_str = joined.trim();
-            sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
-        }
+        log_dmem_result(op, &path, name, values, &first_write);
         return;
     }
 
     let retryable = first_write
         .as_ref()
         .is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind()));
-
-    match op {
-        Op::Revert => {
-            let res = if retryable {
-                thread::sleep(RETRY_DURATION);
-                values.iter().try_for_each(|value| fs::write(&path, value))
-            } else {
-                first_write
-            };
-            if let Err(err) = res {
-                sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
-            } else if CONFIG.debug_logs {
-                let joined = values.join(", ");
-                let values_str = joined.trim();
-                sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
-            }
-        }
-        Op::Boost => {
-            if !retryable {
-                if let Err(err) = first_write {
-                    sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
-                }
-                return;
-            }
-            let name = name.to_string();
-            thread::spawn(move || {
-                let mut res = first_write;
-                for retry in 1..RETRY_COUNT {
-                    if BOOST_GENERATION.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    sd_journal_log!(5, "Could not write to dmem.low. Retrying {retry} / {RETRY_COUNT}.").unwrap_or(());
-                    thread::sleep(RETRY_DURATION);
-                    if BOOST_GENERATION.load(Ordering::SeqCst) != generation {
-                        return;
-                    }
-                    res = values.iter().try_for_each(|value| fs::write(&path, value));
-                    if res.is_ok() || !res.as_ref().is_err_and(|error| ACCEPTED_ERRORS.contains(&error.kind())) {
-                        break;
-                    }
-                }
-                if let Err(err) = res {
-                    sd_journal_log!(3, "Error {op} VRAM: {err} for path: {path}.").unwrap_or(());
-                } else if CONFIG.debug_logs {
-                    let joined = values.join(", ");
-                    let values_str = joined.trim();
-                    sd_journal_log!(7, "{op} VRAM for {name} with values: {values_str}.").unwrap_or(());
-                }
-            });
-        }
+    if !retryable {
+        log_dmem_result(op, &path, name, values, &first_write);
+        return;
     }
+
+    let name = name.to_string();
+    thread::spawn(move || {
+        if let Some(res) = retry_dmem_write(&path, op, values, generation, path_seq, first_write, RETRY_DURATION) {
+            log_dmem_result(op, &path, &name, values, &res);
+        }
+    });
 }
 
 pub fn write_cgroup(client: &ActiveClient, op: Op) {
@@ -375,5 +397,76 @@ mod test {
                                    Buffers:         1458896 kB
                                    Cached:         26073504 kB"#;
         parse_mem_lines(invalid_lines, &Config::default());
+    }
+
+    #[test]
+    fn test_should_log_dmem_error_ignores_not_found_on_revert() {
+        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let perm_denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
+        assert!(!super::should_log_dmem_error(super::Op::Revert, &not_found));
+        assert!(super::should_log_dmem_error(super::Op::Revert, &perm_denied));
+        assert!(super::should_log_dmem_error(super::Op::Boost, &not_found));
+        assert!(super::should_log_dmem_error(super::Op::Boost, &perm_denied));
+    }
+
+    #[test]
+    fn test_revert_retry_succeeds_across_generation_bump_for_other_path() {
+        let dir = std::env::temp_dir().join(format!("hfb-test-revert-{}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            panic!("failed to create temp test dir");
+        }
+        let dmem_path = dir.join("dmem.low");
+        let path_str = dmem_path.to_string_lossy().to_string();
+
+        let generation = super::next_generation();
+        let path_seq = super::record_path_op(&path_str);
+
+        // Simulate focus moving to another window while this revert is pending.
+        super::next_generation();
+        super::record_path_op("/sys/fs/cgroup/other/dmem.low");
+
+        // Create the file so retry succeeds (simulates dmemcg-booster finishing setup).
+        if std::fs::write(&dmem_path, "old").is_err() {
+            panic!("failed to create temp dmem.low");
+        }
+        let values = vec!["drm/0000:03:00.0/vram 0\n".to_string()];
+        let initial_err = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let outcome = super::retry_dmem_write(
+            &path_str,
+            super::Op::Revert,
+            &values,
+            generation,
+            path_seq,
+            initial_err,
+            std::time::Duration::from_millis(1),
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(outcome, Some(Ok(()))));
+    }
+
+    #[test]
+    fn test_revert_retry_aborts_when_same_path_reboosted() {
+        let path_str = "/tmp/hfb-nonexistent-reboosted/dmem.low";
+        let generation = super::next_generation();
+        let path_seq = super::record_path_op(path_str);
+
+        // Same path gets a new operation (e.g. Op::Boost).
+        super::record_path_op(path_str);
+
+        let values = vec!["drm/0000:03:00.0/vram 0\n".to_string()];
+        let initial_err = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let outcome = super::retry_dmem_write(
+            path_str,
+            super::Op::Revert,
+            &values,
+            generation,
+            path_seq,
+            initial_err,
+            std::time::Duration::from_millis(1),
+        );
+
+        assert!(outcome.is_none());
     }
 }

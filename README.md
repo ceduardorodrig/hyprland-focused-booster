@@ -57,7 +57,6 @@ systemctl --user enable --now hyprland-focused-booster.service # For current use
 sudo systemctl --user --global enable hyprland-focused-booster.service # For all users
 ```
 
-<<<<<<< HEAD
 ## Configuration
 
 Configuration is optional and default values will be used if configuration file
