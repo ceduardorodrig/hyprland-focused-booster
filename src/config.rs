@@ -197,51 +197,47 @@ mod test {
             assert_config
         );
     }
+    /// Every clamping case keeps `cpu_boost = true` and restores the default of
+    /// each out-of-range value, so one expectation covers them all.
+    fn assert_clamped_to_defaults(toml: &str) {
+        assert_eq!(
+            parse_config(Ok(toml)),
+            Config {
+                cpu_boost: true,
+                ..Config::default()
+            }
+        );
+    }
     #[test]
     fn test_config_clamping_upper() {
-        let valid_toml = Ok(r#"
+        assert_clamped_to_defaults(
+            r#"
             cpu_boost = true
             vram_boost_value = 200
             ram_boost_value = 200
             cpu_boost_value = 100000
-        "#);
-        assert_eq!(
-            parse_config(valid_toml),
-            Config {
-                cpu_boost: true,
-                ..Config::default()
-            }
+        "#,
         );
     }
     #[test]
     fn test_config_clamping_lower() {
-        let valid_toml = Ok(r#"
+        assert_clamped_to_defaults(
+            r#"
             cpu_boost = true
             vram_boost_value = -1
             ram_boost_value = -1
             cpu_boost_value = -1
-        "#);
-        assert_eq!(
-            parse_config(valid_toml),
-            Config {
-                cpu_boost: true,
-                ..Config::default()
-            }
+        "#,
         );
     }
     #[test]
     fn test_config_clamping_nan() {
-        let valid_toml = Ok(r#"
+        assert_clamped_to_defaults(
+            r#"
             cpu_boost = true
             vram_boost_value = nan
             ram_boost_value = inf
-        "#);
-        assert_eq!(
-            parse_config(valid_toml),
-            Config {
-                cpu_boost: true,
-                ..Config::default()
-            }
+        "#,
         );
     }
 }

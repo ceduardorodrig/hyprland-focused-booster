@@ -179,8 +179,12 @@ fn is_dmem_superseded(op: Op, path: &str, generation: u64, path_seq: u64) -> boo
     matches!(op, Op::Boost) && BOOST_GENERATION.load(Ordering::SeqCst) != generation
 }
 
+/// A refused `Revert` is not a defect: at login UWSM spawns the whole session at
+/// once and dmemcg-booster may not have chowned `dmem.low` yet, so the write is
+/// denied for a scope we never boosted. Its `dmem.low` is still 0, so the revert
+/// is a no-op and the line only poisons `stenio --gaming` IPC health.
 fn should_log_dmem_error(op: Op, err: &io::Error) -> bool {
-    !(op == Op::Revert && err.kind() == io::ErrorKind::NotFound)
+    !(op == Op::Revert && matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied))
 }
 
 fn log_dmem_result(op: Op, path: &str, name: &str, values: &[String], res: &io::Result<()>) {
@@ -400,12 +404,14 @@ mod test {
     }
 
     #[test]
-    fn test_should_log_dmem_error_ignores_not_found_on_revert() {
+    fn test_should_log_dmem_error_ignores_refusals_on_revert() {
         let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
         let perm_denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
 
+        // Boot race: the scope is not ours yet and its dmem.low is still 0.
         assert!(!super::should_log_dmem_error(super::Op::Revert, &not_found));
-        assert!(super::should_log_dmem_error(super::Op::Revert, &perm_denied));
+        assert!(!super::should_log_dmem_error(super::Op::Revert, &perm_denied));
+        // A refused boost means the boost did not land: always logged.
         assert!(super::should_log_dmem_error(super::Op::Boost, &not_found));
         assert!(super::should_log_dmem_error(super::Op::Boost, &perm_denied));
     }
