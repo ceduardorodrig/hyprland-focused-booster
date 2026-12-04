@@ -44,8 +44,6 @@ fn main() {
         }
     };
 
-    sync_active_boost(&cmd_sock);
-
     if let Err(err) = listen_active_window_events(&event_sock, &cmd_sock) {
         sd_journal_log!(3, "Event listener stopped: {err}").unwrap_or(());
         let prev_lock = PREVIOUS_CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -106,41 +104,56 @@ fn get_active_client(cmd_sock: &Path) -> Result<Option<ActiveClient>, String> {
     parse_active_client(&response)
 }
 
+fn target_unchanged(previous: Option<&ActiveClient>, current: Option<&ActiveClient>) -> bool {
+    match (previous, current) {
+        (None, None) => true,
+        (Some(previous), Some(current)) => previous.pid == current.pid,
+        _ => false,
+    }
+}
+
 fn sync_active_boost(cmd_sock: &Path) {
     let mut prev_lock = PREVIOUS_CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
-    next_generation();
 
-    match get_active_client(cmd_sock) {
-        Ok(current) => match (prev_lock.as_ref(), current) {
-            (None, None) => (),
-            (None, Some(client)) => {
-                write_cgroup(&client, Op::Boost);
-                *prev_lock = Some(client);
-            }
-            (Some(previous), None) => {
-                write_cgroup(previous, Op::Revert);
-                *prev_lock = None;
-            }
-            (Some(previous), Some(client)) => {
-                if previous.pid != client.pid {
-                    write_cgroup(previous, Op::Revert);
-                    write_cgroup(&client, Op::Boost);
-                    *prev_lock = Some(client);
-                }
-            }
-        },
+    let current = match get_active_client(cmd_sock) {
+        Ok(current) => current,
         Err(err) => {
-            if let Some(previous) = prev_lock.as_ref() {
-                write_cgroup(previous, Op::Revert);
-                *prev_lock = None;
+            if prev_lock.is_some() {
+                next_generation();
+            }
+            if let Some(previous) = prev_lock.take() {
+                write_cgroup(&previous, Op::Revert);
             }
             sd_journal_log!(4, "Failed to get active window: {err}").unwrap_or(());
+            return;
         }
+    };
+
+    // A repeated event for the window already boosted must not cancel an in-flight
+    // `dmem.low` retry: that is the one window whose boost is still pending.
+    if target_unchanged(prev_lock.as_ref(), current.as_ref()) {
+        return;
+    }
+
+    next_generation();
+
+    if let Some(previous) = prev_lock.as_ref() {
+        write_cgroup(previous, Op::Revert);
+    }
+    match current {
+        Some(client) => {
+            write_cgroup(&client, Op::Boost);
+            *prev_lock = Some(client);
+        }
+        None => *prev_lock = None,
     }
 }
 
 fn listen_active_window_events(event_sock: &Path, cmd_sock: &Path) -> io::Result<()> {
     let stream = UnixStream::connect(event_sock)?;
+    // Subscribe first, then sync: any focus change that happens while the one-shot
+    // query is in flight still arrives through the socket, so none is lost.
+    sync_active_boost(cmd_sock);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
 
@@ -163,6 +176,7 @@ fn listen_active_window_events(event_sock: &Path, cmd_sock: &Path) -> io::Result
 mod tests {
     use super::parse_active_client;
     use crate::boost::ActiveClient;
+    use crate::target_unchanged;
 
     #[test]
     fn parse_active_client_handles_valid_empty_and_null() {
@@ -184,5 +198,23 @@ mod tests {
     #[test]
     fn parse_active_client_rejects_invalid_json() {
         assert!(parse_active_client("{not-json").is_err());
+    }
+
+    #[test]
+    fn target_unchanged_only_when_pid_matches() {
+        let kitty = ActiveClient {
+            pid: 4242,
+            initial_title: "kitty".to_string(),
+        };
+        let other = ActiveClient {
+            pid: 4343,
+            initial_title: "zen".to_string(),
+        };
+
+        assert!(target_unchanged(None, None));
+        assert!(target_unchanged(Some(&kitty), Some(&kitty)));
+        assert!(!target_unchanged(Some(&kitty), Some(&other)));
+        assert!(!target_unchanged(Some(&kitty), None));
+        assert!(!target_unchanged(None, Some(&kitty)));
     }
 }
