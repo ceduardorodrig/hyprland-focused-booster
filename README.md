@@ -85,14 +85,14 @@ ram_boost_value = 100.0 # Percentage of RAM prioritized for focused application.
 debug_logs = false # Enables debug logs (priority 7) to systemd journal. Defaults to true in debug builds
 ```
 
-## Fork Changes (`fix/hyprland-ipc-activewindow`)
+## Fork Changes
 
 This fork includes several stability, compatibility, and robustness improvements:
 
-- **Direct Unix Socket IPC:** Interacts directly with Hyprland's event (`.socket2.sock` via `activewindowv2>>`) and command (`.socket.sock` via `j/activewindow`) Unix sockets instead of depending on outdated crates (`hyprland = "0.4.0-beta.3"`), preventing deserialization panics caused by newer Hyprland IPC events and fields.
-- **Startup Sync & Clean Shutdown:** Synchronizes the initial active window on startup (`sync_active_boost`) and handles shutdown signals (`SIGINT`/`SIGTERM`) cleanly, ensuring boosted memory settings are properly reverted without noisy error logs.
-- **Non-blocking Retries with Generation Cancellation:** Retries `dmem.low` writes asynchronously with an `AtomicU64` generation counter to safely cancel stale background retries whenever the active window changes, including poisoned-mutex recovery.
-- **Panic-Free Architecture & Unit Tests:** Eliminates `.unwrap()` / `.expect()` panics across runtime paths in accordance with strict safety practices, backed by a comprehensive unit test suite (`cargo test`).
+- **Direct Unix Socket IPC:** Interacts directly with Hyprland's event (`.socket2.sock` via `activewindowv2>>`) and command (`.socket.sock` via `j/activewindow`) Unix sockets instead of a `hyprland` crate, and deserializes only `pid` and `initialTitle`. Workspace events are never parsed, so a named or `special:*` workspace cannot crash the daemon. Upstream 0.2.1 reached the same behaviour by switching to `hyprland-rs-next`, an unpublished git revision that still aborts the process on any event line it cannot parse (fixed 4096-byte read, `.expect("Failed to start event listener")`); this fork has no such dependency and no such limit.
+- **Startup Sync & Clean Shutdown:** Subscribes to the event socket first, then synchronizes the already-focused window (`sync_active_boost`), so no focus change falls between the two, and handles `SIGINT`/`SIGTERM` cleanly by reverting the boosted cgroup before exiting.
+- **Non-blocking Retries with Generation Cancellation:** Retries `dmem.low` writes on a spawned thread with an `AtomicU64` generation counter, cancelled only when the boost target really changes, plus poisoned-mutex recovery — so focus handling never blocks for the ~2 s a retry can take, and a repeated event for the same window does not drop its pending boost.
+- **Panic-Free Runtime Paths & Unit Tests:** No `.unwrap()` or `.expect()` on runtime paths; initialization still aborts deliberately when the GPU or `MemTotal` cannot be read rather than boosting a cgroup it cannot size. Covered by unit tests (`cargo test`).
 
 <div align="center">
 
