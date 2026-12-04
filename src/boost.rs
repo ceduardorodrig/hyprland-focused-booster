@@ -291,34 +291,71 @@ pub fn write_cgroup_dmem(path: &str, name: &str, op: Op) {
     });
 }
 
+/// Extracts the unified cgroup-v2 path from a `/proc/<pid>/cgroup` body.
+///
+/// cgroup v2 writes exactly one line, `0::<path>`. Anything else (cgroup v1,
+/// or an empty file) yields `None` so the caller can fall back to systemd.
+fn parse_proc_cgroup(content: &str) -> Option<String> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").filter(|path| path.starts_with('/')))
+        .map(ToString::to_string)
+}
+
+fn cgroup_from_proc(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .and_then(|content| parse_proc_cgroup(&content))
+}
+
 pub fn write_cgroup(client: &ActiveClient, op: Op) {
     let pid = client.pid;
     let name = &client.initial_title;
 
-    match systemd::login::get_cgroup(Some(pid)) {
-        Ok(service) => {
-            let path = format!("/sys/fs/cgroup{}", service);
-            if path.contains("app.slice") {
-                WRITE_OPERATIONS.iter().for_each(|wo| {
-                    wo(&path, name, op);
-                });
+    // The process's own cgroup is authoritative: `systemd::login::get_cgroup`
+    // resolves a Hyprland-spawned window (app.slice/app-graphical.slice/…scope)
+    // up to the slice root, which protects every app under it instead of the
+    // focused one. Fall back to systemd only when /proc is unreadable.
+    let path = match cgroup_from_proc(pid) {
+        Some(service) => format!("/sys/fs/cgroup{service}"),
+        None => match systemd::login::get_cgroup(Some(pid)) {
+            Ok(service) => format!("/sys/fs/cgroup{service}"),
+            Err(e) => {
+                // Skip writing to journal when previous process no longer exists.
+                if !e.to_string().contains("No such process") {
+                    sd_journal_log!(4, "Error when trying to find cgroup by pid: {pid} with error: {e}").unwrap_or(());
+                }
+                return;
             }
-        }
-        Err(e) => {
-            // Skip writing to journal when previous process no longer exists.
-            if !e.to_string().contains("No such process") {
-                sd_journal_log!(4, "Error when trying to find cgroup by pid: {pid} with error: {e}").unwrap_or(());
-            }
-        }
+        },
+    };
+
+    if path.contains("app.slice") {
+        WRITE_OPERATIONS.iter().for_each(|wo| {
+            wo(&path, name, op);
+        });
     }
 }
 
 #[cfg(test)]
 mod test {
     use crate::{
-        boost::{DmemValueStrings, MemValueStrings, parse_dmem_lines, parse_mem_lines},
+        boost::{DmemValueStrings, MemValueStrings, parse_dmem_lines, parse_mem_lines, parse_proc_cgroup},
         config::Config,
     };
+
+    #[test]
+    fn parses_unified_cgroup_path_only() {
+        let scope =
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/app-graphical.slice/app-Hyprland-kitty-1.scope";
+        assert_eq!(parse_proc_cgroup(&format!("0::{scope}\n")), Some(scope.to_string()));
+        assert_eq!(parse_proc_cgroup(""), None);
+        assert_eq!(parse_proc_cgroup("12:cpu,memory:/legacy\n"), None);
+        assert_eq!(parse_proc_cgroup("0::relative"), None);
+    }
 
     #[test]
     fn test_valid_dmem_parsing_with_default_config() {
