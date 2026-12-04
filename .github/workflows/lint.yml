@@ -11,7 +11,7 @@ jobs:
     name: Rustfmt + Clippy + Test
     runs-on: [ubuntu-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - name: Install system depenencies
         run: sudo apt update && sudo apt install -y libsystemd-dev
       - uses: Swatinem/rust-cache@v2
@@ -22,6 +22,6 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --verbose
